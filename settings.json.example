@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/smem-session-start.py"
+            "command": "python3 ~/.recall/hooks/session-start.py"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/smem-user-prompt.py"
+            "command": "python3 ~/.recall/hooks/user-prompt.py"
           }
         ]
       }
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/smem-pre-compact.py"
+            "command": "python3 ~/.recall/hooks/pre-compact.py"
           }
         ]
       }
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/hooks/smem-session-end.py"
+            "command": "python3 ~/.recall/hooks/session-end.py"
           }
         ]
       }

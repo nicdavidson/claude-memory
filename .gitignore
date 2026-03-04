@@ -6,4 +6,12 @@ venv/
 *.egg-info/
 dist/
 build/
+
+# Data directories (created at runtime)
+*.db
+logs/
+chromadb/
+
+# OS
 .DS_Store
+Thumbs.db

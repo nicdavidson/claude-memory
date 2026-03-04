@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """
-Semantic Memory Service for Claude Code
+Recall - Semantic Memory Service
 
-Local embedding service that stores what Claude learns across sessions
+Local embedding service that stores what your AI tools learn across sessions
 and makes it available via semantic search. Runs on GPU or CPU.
 
 Endpoints:
-  POST /ingest   — add a document (deduplicates by content hash)
-  POST /query    — semantic search across a collection
-  GET  /collections — list all collections
-  GET  /stats    — usage metrics
-  GET  /health   — health check
-  DELETE /collection/{name} — delete a collection
-  DELETE /collection/{name}/document/{doc_id} — delete a document
+  POST /ingest     - add a document (deduplicates by content hash)
+  POST /query      - semantic search across a collection
+  GET  /collections - list all collections with counts
+  GET  /stats      - usage metrics from JSONL log (legacy)
+  GET  /reporting  - structured stats from SQLite reporting DB
+  GET  /health     - health check
+  DELETE /collection/{name} - delete a collection
+  DELETE /collection/{name}/document/{doc_id} - delete a document
 """
 
 import hashlib
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time as _time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -32,36 +35,35 @@ from chromadb.config import Settings
 from sentence_transformers import SentenceTransformer
 import torch
 
-# ── Configuration ──────────────────────────────────────────────
-# All paths configurable via environment variables
+# -- Configuration ---------------------------------------------------------
 
-SMEM_HOME = Path(os.environ.get("SMEM_HOME", Path.home() / ".claude-memory"))
-SMEM_HOME.mkdir(parents=True, exist_ok=True)
+RECALL_HOME = Path(os.environ.get("RECALL_HOME", Path.home() / ".recall"))
+RECALL_HOME.mkdir(parents=True, exist_ok=True)
 
-CHROMA_DIR = Path(os.environ.get("SMEM_CHROMA_DIR", SMEM_HOME / "chromadb"))
+CHROMA_DIR = Path(os.environ.get("RECALL_CHROMA_DIR", RECALL_HOME / "chromadb"))
 CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 
-LOG_DIR = SMEM_HOME / "logs"
+LOG_DIR = RECALL_HOME / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 USAGE_LOG = LOG_DIR / "usage.jsonl"
-PORT = int(os.environ.get("SMEM_PORT", 8765))
-MODEL_NAME = os.environ.get("SMEM_MODEL", "BAAI/bge-large-en-v1.5")
+DB_PATH = RECALL_HOME / "recall.db"
+PORT = int(os.environ.get("RECALL_PORT", 8765))
+MODEL_NAME = os.environ.get("RECALL_MODEL", "BAAI/bge-large-en-v1.5")
 
-# GPU device: "auto" (detect), "cpu", or "cuda:0", "cuda:1", etc.
-DEVICE = os.environ.get("SMEM_DEVICE", "auto")
+DEVICE = os.environ.get("RECALL_DEVICE", "auto")
 
-# Protected collections require ?confirm=NUKE to delete
 PROTECTED_COLLECTIONS = set(
-    os.environ.get("SMEM_PROTECTED", "memory_personal,memory_project").split(",")
+    os.environ.get("RECALL_PROTECTED", "memory_personal,memory_project").split(",")
 )
+
+DEFAULT_COLLECTIONS = ["memory_personal", "memory_project"]
 
 
 def _resolve_device() -> str:
     if DEVICE == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     if DEVICE.startswith("cuda"):
-        # e.g. "cuda:1" — set CUDA_VISIBLE_DEVICES so torch sees it as device 0
         if ":" in DEVICE:
             dev_id = DEVICE.split(":")[1]
             os.environ["CUDA_VISIBLE_DEVICES"] = dev_id
@@ -69,26 +71,117 @@ def _resolve_device() -> str:
     return "cpu"
 
 
-# ── Logging ────────────────────────────────────────────────────
+# -- Logging ---------------------------------------------------------------
 
-def _log(level: str, msg: str, **extra):
-    entry = {"ts": _time.strftime("%Y-%m-%dT%H:%M:%S"), "level": level,
-             "module": "semantic-memory", "msg": msg, **extra}
+log = logging.getLogger("recall")
+logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s",
+                    stream=sys.stdout)
+
+
+def _log_jsonl(level: str, msg: str, **extra):
+    entry = {"ts": datetime.now().isoformat(), "level": level,
+             "module": "recall", "msg": msg, **extra}
     try:
         with open(USAGE_LOG, "a") as f:
             f.write(json.dumps(entry, default=str) + "\n")
     except Exception:
         pass
-    print(f"[{level}] {msg}", file=sys.stderr if level != "INFO" else sys.stdout)
 
 
-# ── FastAPI App ────────────────────────────────────────────────
+# -- SQLite Reporting DB ---------------------------------------------------
 
-app = FastAPI(title="Claude Code Semantic Memory", version="1.0.0")
+def _init_reporting_db():
+    schema_path = Path(__file__).parent / "schema.sql"
+    conn = sqlite3.connect(str(DB_PATH))
+    if schema_path.exists():
+        conn.executescript(schema_path.read_text())
+    conn.close()
+    log.info("reporting DB ready: %s", DB_PATH)
+
+
+def _report(action: str, collection: str, latency_ms: float,
+            caller: str = "service", session_id: str = None, **extra):
+    """Write to both JSONL (legacy) and SQLite reporting DB."""
+    _log_jsonl("INFO", action, collection=collection, latency_ms=latency_ms, **extra)
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        conn.execute(
+            """INSERT INTO operations (ts, action, collection, caller, session_id,
+               latency_ms, status, result_count, top_distance, content_len, topic, error_msg)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (datetime.now().isoformat(), action, collection, caller, session_id,
+             round(latency_ms, 1),
+             extra.get("status", "success"),
+             extra.get("result_count"),
+             extra.get("top_distance"),
+             extra.get("content_len"),
+             extra.get("topic"),
+             extra.get("error_msg"))
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+# -- FastAPI App -----------------------------------------------------------
 
 embedding_model = None
 chroma_client = None
 
+
+@asynccontextmanager
+async def lifespan(app):
+    global embedding_model, chroma_client
+
+    _init_reporting_db()
+
+    device = _resolve_device()
+    log.info("starting recall (device=%s, model=%s)", device, MODEL_NAME)
+
+    if device == "cuda" and torch.cuda.is_available():
+        log.info("CUDA: %s", torch.cuda.get_device_name(0))
+    elif device == "cuda":
+        log.warning("CUDA requested but not available, falling back to CPU")
+        device = "cpu"
+
+    embedding_model = SentenceTransformer(MODEL_NAME, device=device)
+    log.info("embedding model loaded on %s", embedding_model.device)
+
+    chroma_client = chromadb.PersistentClient(
+        path=str(CHROMA_DIR),
+        settings=Settings(anonymized_telemetry=False, allow_reset=True)
+    )
+
+    for name in DEFAULT_COLLECTIONS:
+        chroma_client.get_or_create_collection(
+            name=name, metadata={"description": f"Default {name} collection"}
+        )
+
+    _snapshot_collections()
+    log.info("recall ready on port %d", PORT)
+    yield
+    log.info("recall shutting down")
+
+
+app = FastAPI(title="Recall", version="2.0.0", lifespan=lifespan)
+
+
+def _snapshot_collections():
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        for col in chroma_client.list_collections():
+            conn.execute(
+                "INSERT INTO collection_snapshots (collection, doc_count) VALUES (?, ?)",
+                (col.name, col.count())
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+# -- Models ----------------------------------------------------------------
 
 class Document(BaseModel):
     content: str
@@ -115,46 +208,18 @@ class QueryResponse(BaseModel):
     collection: str
 
 
-@app.on_event("startup")
-async def startup_event():
-    global embedding_model, chroma_client
-
-    device = _resolve_device()
-    _log("INFO", "starting semantic memory service",
-         device=device, model=MODEL_NAME, chroma_dir=str(CHROMA_DIR))
-
-    if device == "cuda" and torch.cuda.is_available():
-        _log("INFO", f"CUDA: {torch.cuda.get_device_name(0)}")
-    elif device == "cuda":
-        _log("WARNING", "CUDA requested but not available, falling back to CPU")
-        device = "cpu"
-
-    embedding_model = SentenceTransformer(MODEL_NAME, device=device)
-    _log("INFO", f"embedding model loaded on {embedding_model.device}")
-
-    chroma_client = chromadb.PersistentClient(
-        path=str(CHROMA_DIR),
-        settings=Settings(anonymized_telemetry=False, allow_reset=True)
-    )
-
-    # Create default collections
-    for name in ["memory_personal", "memory_project"]:
-        chroma_client.get_or_create_collection(
-            name=name, metadata={"description": f"Default {name} collection"}
-        )
-
-    _log("INFO", "semantic memory service ready", port=PORT)
-
+# -- Endpoints -------------------------------------------------------------
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "service": "recall"}
 
 
 @app.get("/")
 async def root():
     return {
-        "service": "Claude Code Semantic Memory",
+        "service": "Recall",
+        "version": "2.0.0",
         "status": "operational",
         "device": str(embedding_model.device) if embedding_model else "loading",
         "collections": [col.name for col in chroma_client.list_collections()]
@@ -164,7 +229,6 @@ async def root():
 
 @app.post("/ingest", response_model=IngestResponse)
 async def ingest_document(doc: Document):
-    """Ingest a document. Deduplicates by content hash."""
     try:
         t0 = _time.time()
 
@@ -182,8 +246,8 @@ async def ingest_document(doc: Document):
         existing = collection.get(ids=[doc_id])
         if existing and existing["ids"]:
             latency_ms = round((_time.time() - t0) * 1000, 1)
-            _log("INFO", "duplicate skipped", collection=doc.collection,
-                 doc_id=doc_id, latency_ms=latency_ms)
+            _report("ingest", doc.collection, latency_ms,
+                    status="duplicate", content_len=len(doc.content))
             return IngestResponse(success=True, document_id=doc_id,
                                   collection=doc.collection)
 
@@ -202,19 +266,21 @@ async def ingest_document(doc: Document):
         )
 
         latency_ms = round((_time.time() - t0) * 1000, 1)
-        _log("INFO", "ingested", collection=doc.collection,
-             doc_id=doc_id, content_len=len(doc.content), latency_ms=latency_ms)
+        _report("ingest", doc.collection, latency_ms,
+                content_len=len(doc.content), topic=doc.metadata.get("topic"))
+        log.info("ingested %d chars into %s (%.1fms)",
+                 len(doc.content), doc.collection, latency_ms)
         return IngestResponse(success=True, document_id=doc_id,
                               collection=doc.collection)
 
     except Exception as e:
-        _log("ERROR", f"ingest failed: {e}", collection=doc.collection)
+        _report("ingest", doc.collection, 0, status="error", error_msg=str(e))
+        log.error("ingest failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/query", response_model=QueryResponse)
 async def query_memory(query: Query):
-    """Semantic search across a collection."""
     try:
         t0 = _time.time()
         collection = chroma_client.get_collection(query.collection)
@@ -239,13 +305,15 @@ async def query_memory(query: Query):
                 })
 
         latency_ms = round((_time.time() - t0) * 1000, 1)
-        _log("INFO", "query", collection=query.collection,
-             results=len(formatted), latency_ms=latency_ms)
+        top_dist = formatted[0]["distance"] if formatted else None
+        _report("query", query.collection, latency_ms,
+                result_count=len(formatted), top_distance=top_dist)
         return QueryResponse(results=formatted, query=query.query,
                              collection=query.collection)
 
     except Exception as e:
-        _log("ERROR", f"query failed: {e}", collection=query.collection)
+        _report("query", query.collection, 0, status="error", error_msg=str(e))
+        log.error("query failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -260,15 +328,100 @@ async def list_collections():
     }
 
 
+@app.get("/reporting")
+async def reporting(days: int = 7):
+    """Structured reporting from SQLite DB."""
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        conn.row_factory = sqlite3.Row
+        c = conn.cursor()
+
+        cutoff = f"datetime('now', '-{days} days')"
+
+        c.execute(f"""
+            SELECT action, COUNT(*) as count, ROUND(AVG(latency_ms), 1) as avg_latency,
+                   COUNT(CASE WHEN status = 'error' THEN 1 END) as errors,
+                   COUNT(CASE WHEN status = 'duplicate' THEN 1 END) as duplicates
+            FROM operations WHERE ts > {cutoff}
+            GROUP BY action
+        """)
+        by_action = {row["action"]: dict(row) for row in c.fetchall()}
+
+        c.execute(f"SELECT COUNT(*) FROM operations WHERE ts > {cutoff}")
+        total = c.fetchone()[0]
+
+        c.execute(f"""
+            SELECT collection, COUNT(*) as count
+            FROM operations WHERE ts > {cutoff}
+            GROUP BY collection ORDER BY count DESC
+        """)
+        by_collection = {row["collection"]: row["count"] for row in c.fetchall()}
+
+        c.execute(f"""
+            SELECT caller, COUNT(*) as count
+            FROM operations WHERE ts > {cutoff}
+            GROUP BY caller ORDER BY count DESC
+        """)
+        by_caller = {row["caller"]: row["count"] for row in c.fetchall()}
+
+        c.execute(f"""
+            SELECT hook_type, COUNT(*) as count,
+                   SUM(memories_written) as total_writes,
+                   SUM(decisions_extracted) as total_decisions
+            FROM hook_events WHERE ts > {cutoff}
+            GROUP BY hook_type
+        """)
+        hooks = {row["hook_type"]: dict(row) for row in c.fetchall()}
+
+        c.execute(f"""
+            SELECT date(ts) as day, COUNT(*) as ops,
+                   COUNT(CASE WHEN action = 'query' THEN 1 END) as queries,
+                   COUNT(CASE WHEN action = 'ingest' THEN 1 END) as writes
+            FROM operations WHERE ts > {cutoff}
+            GROUP BY date(ts) ORDER BY day
+        """)
+        daily = [dict(row) for row in c.fetchall()]
+
+        c.execute(f"""
+            SELECT ts, action, collection, error_msg
+            FROM operations WHERE status = 'error' AND ts > {cutoff}
+            ORDER BY ts DESC LIMIT 5
+        """)
+        recent_errors = [dict(row) for row in c.fetchall()]
+
+        c.execute("""
+            SELECT collection, doc_count, ts
+            FROM collection_snapshots
+            WHERE id IN (SELECT MAX(id) FROM collection_snapshots GROUP BY collection)
+        """)
+        collection_sizes = {row["collection"]: {"count": row["doc_count"], "as_of": row["ts"]}
+                           for row in c.fetchall()}
+
+        conn.close()
+
+        return {
+            "period_days": days,
+            "total_operations": total,
+            "by_action": by_action,
+            "by_collection": by_collection,
+            "by_caller": by_caller,
+            "hooks": hooks,
+            "daily_trend": daily,
+            "recent_errors": recent_errors,
+            "collection_sizes": collection_sizes,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/stats")
 async def usage_stats():
-    """Usage stats from the client-side log."""
-    log_path = SMEM_HOME / "logs" / "smem_usage.jsonl"
-    if not log_path.exists():
+    """Legacy: usage stats from JSONL log."""
+    if not USAGE_LOG.exists():
         return {"queries": 0, "writes": 0, "errors": 0}
 
     entries = []
-    for line in log_path.read_text().strip().split("\n"):
+    for line in USAGE_LOG.read_text().strip().split("\n"):
         if line:
             try:
                 entries.append(json.loads(line))
@@ -303,7 +456,7 @@ async def delete_collection(collection_name: str, confirm: str = ""):
         )
     try:
         chroma_client.delete_collection(collection_name)
-        _log("WARNING", "collection deleted", collection=collection_name)
+        log.warning("collection deleted: %s", collection_name)
         return {"success": True, "message": f"Collection {collection_name} deleted"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

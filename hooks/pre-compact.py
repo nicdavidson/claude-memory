@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PreCompact Hook — Save working state before context compression
+Recall - PreCompact Hook
 
 Fires right before Claude Code compresses context. Compaction loses detail,
 so we capture what matters:
@@ -14,47 +14,13 @@ This is a "save game" so post-compaction Claude can pick up where it left off.
 import json
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
-import urllib.request
 
-SMEM_HOME = Path(os.environ.get("SMEM_HOME", Path.home() / ".claude-memory"))
-MEMORY_API = os.environ.get("SMEM_URL", "http://localhost:8765")
-BRIEF_FILE = SMEM_HOME / "brief.md"
-USAGE_LOG = SMEM_HOME / "logs" / "smem_usage.jsonl"
-PERSONAL_COLLECTION = os.environ.get("SMEM_PERSONAL", "memory_personal")
-
-
-def memory_ingest(content: str, collection: str, metadata: dict) -> bool:
-    try:
-        payload = json.dumps({
-            "content": content, "collection": collection, "metadata": metadata
-        }).encode()
-        req = urllib.request.Request(
-            f"{MEMORY_API}/ingest", data=payload,
-            headers={"Content-Type": "application/json"}, method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
-    except Exception as e:
-        print(f"[pre-compact] ingest failed: {e}", file=sys.stderr)
-        return False
-
-
-def log_usage(action: str, collection: str, **extra):
-    USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "ts": datetime.now().isoformat(),
-        "action": action, "collection": collection,
-        "latency_ms": 0, "caller": "hook:pre-compact",
-        "session": os.environ.get("CLAUDE_SESSION_ID", "unknown")[:8],
-        **extra,
-    }
-    try:
-        with open(USAGE_LOG, "a") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
-    except Exception:
-        pass
+sys.path.insert(0, str(Path(__file__).parent))
+from _common import (RECALL_HOME, BRIEF_FILE, PERSONAL,
+                      memory_ingest, log_usage, log_hook_event)
 
 
 def parse_transcript(transcript_path: str) -> dict:
@@ -118,6 +84,8 @@ def parse_transcript(transcript_path: str) -> dict:
 
 
 def main():
+    t0 = time.time()
+
     stdin_data = sys.stdin.read()
     transcript_path = None
     session_id = os.environ.get("CLAUDE_SESSION_ID", "unknown")
@@ -129,14 +97,18 @@ def main():
         pass
 
     if not transcript_path:
+        print("[recall:pre-compact] no transcript path provided", file=sys.stderr)
         sys.exit(0)
 
     now = datetime.now()
     timestamp = now.strftime("%Y-%m-%d %H:%M")
     data = parse_transcript(transcript_path)
 
-    lines = [f"# Working State — {timestamp} (session {session_id[:8]})"]
-    lines.append("_(pre-compaction snapshot — context about to be compressed)_")
+    print(f"[recall:pre-compact] saving working state "
+          f"(goal: {data.get('current_goal', 'none')[:60]})", file=sys.stderr)
+
+    lines = [f"# Working State - {timestamp} (session {session_id[:8]})"]
+    lines.append("_(pre-compaction snapshot - context about to be compressed)_")
 
     if data.get("current_goal"):
         lines.append(f"\n## Current Goal\n{data['current_goal']}")
@@ -152,27 +124,40 @@ def main():
             lines.append(f"- {ctx[:200]}")
 
     snapshot = "\n".join(lines)
+    memories_written = 0
 
     if data.get("files_in_flight") or data.get("current_goal"):
-        memory_ingest(
+        if memory_ingest(
             content=snapshot,
-            collection=PERSONAL_COLLECTION,
+            collection=PERSONAL,
             metadata={
                 "type": "working_state",
                 "session_id": session_id[:8],
                 "date": now.strftime("%Y-%m-%d"),
             }
-        )
-        log_usage("write", PERSONAL_COLLECTION, content_len=len(snapshot),
-                  topic="working_state")
+        ):
+            memories_written += 1
+            print(f"[recall:pre-compact] wrote working state to {PERSONAL} "
+                  f"({len(data.get('files_in_flight', []))} files in flight)",
+                  file=sys.stderr)
+
+        log_usage("write", PERSONAL, "hook:pre-compact",
+                  content_len=len(snapshot), topic="working_state")
 
     if data.get("current_goal"):
         BRIEF_FILE.parent.mkdir(parents=True, exist_ok=True)
         brief = BRIEF_FILE.read_text() if BRIEF_FILE.exists() else ""
-        note = f"\n[Compaction at {timestamp} — goal: {data['current_goal'][:80]}]"
+        note = f"\n[Compaction at {timestamp} - goal: {data['current_goal'][:80]}]"
         if note not in brief:
             BRIEF_FILE.write_text(brief.rstrip() + "\n" + note + "\n")
+            print("[recall:pre-compact] appended compaction note to brief", file=sys.stderr)
 
+    latency = (time.time() - t0) * 1000
+    log_hook_event("pre_compact", latency_ms=latency,
+                   files_modified=len(data.get("files_in_flight", [])),
+                   memories_written=memories_written)
+
+    print(f"[recall:pre-compact] done in {latency:.0f}ms", file=sys.stderr)
     sys.exit(0)
 
 

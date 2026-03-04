@@ -1,0 +1,24 @@
+[Unit]
+Description=Recall - Semantic Memory Service
+After=network.target
+
+[Service]
+Type=simple
+User=%i
+WorkingDirectory=/opt/recall
+ExecStart=/opt/recall/venv/bin/uvicorn server.service:app --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=5
+
+# Environment - override via /etc/recall/recall.env or drop-in
+EnvironmentFile=-/etc/recall/recall.env
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/recall/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

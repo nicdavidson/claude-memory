@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SessionEnd / Stop Hook — Structured memory persistence
+Recall - SessionEnd / Stop Hook
 
 Fires when a Claude Code session ends. Extracts structured information
 from the session transcript and writes useful summaries to memory.
@@ -18,18 +18,12 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-import urllib.request
 
-SMEM_HOME = Path(os.environ.get("SMEM_HOME", Path.home() / ".claude-memory"))
-MEMORY_API = os.environ.get("SMEM_URL", "http://localhost:8765")
-BRIEF_FILE = SMEM_HOME / "brief.md"
-DEDUP_FILE = SMEM_HOME / ".session_end_dedup"
-USAGE_LOG = SMEM_HOME / "logs" / "smem_usage.jsonl"
+sys.path.insert(0, str(Path(__file__).parent))
+from _common import (RECALL_HOME, BRIEF_FILE, PERSONAL, PROJECT,
+                      memory_ingest, log_usage, log_hook_event)
 
-# Which collection gets personal session summaries
-PERSONAL_COLLECTION = os.environ.get("SMEM_PERSONAL", "memory_personal")
-# Which collection gets project-wide summaries (for significant sessions)
-PROJECT_COLLECTION = os.environ.get("SMEM_PROJECT", "memory_project")
+DEDUP_FILE = RECALL_HOME / ".session_end_dedup"
 
 
 def content_hash(text: str) -> str:
@@ -60,38 +54,6 @@ def mark_written(summary_hash: str):
     state["hashes"].append(summary_hash)
     state["hashes"] = state["hashes"][-20:]
     DEDUP_FILE.write_text(json.dumps(state))
-
-
-def memory_ingest(content: str, collection: str, metadata: dict) -> bool:
-    try:
-        payload = json.dumps({
-            "content": content, "collection": collection, "metadata": metadata
-        }).encode()
-        req = urllib.request.Request(
-            f"{MEMORY_API}/ingest", data=payload,
-            headers={"Content-Type": "application/json"}, method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
-    except Exception as e:
-        print(f"[session-end] ingest failed: {e}", file=sys.stderr)
-        return False
-
-
-def log_usage(action: str, collection: str, **extra):
-    USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "ts": datetime.now().isoformat(),
-        "action": action, "collection": collection,
-        "latency_ms": 0, "caller": "hook:session-end",
-        "session": os.environ.get("CLAUDE_SESSION_ID", "unknown")[:8],
-        **extra,
-    }
-    try:
-        with open(USAGE_LOG, "a") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
-    except Exception:
-        pass
 
 
 def parse_transcript(transcript_path: str) -> dict:
@@ -182,7 +144,7 @@ def extract_decisions(assistant_blocks: list[str]) -> list[str]:
 
 def build_summary(data: dict, session_id: str) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lines = [f"# Session Summary — {now} ({session_id[:8]})"]
+    lines = [f"# Session Summary - {now} ({session_id[:8]})"]
     lines.append(f"Turns: {data['user_message_count']}")
 
     if data.get("user_topics"):
@@ -227,6 +189,9 @@ CONTEXT: {' | '.join(context_parts) if context_parts else 'No additional context
 
 
 def main():
+    import time
+    t0 = time.time()
+
     stdin_data = sys.stdin.read()
     transcript_path = None
     session_id = os.environ.get("CLAUDE_SESSION_ID", "unknown")
@@ -238,24 +203,32 @@ def main():
         pass
 
     if not transcript_path:
+        print("[recall:session-end] no transcript path provided", file=sys.stderr)
         sys.exit(0)
 
+    print(f"[recall:session-end] processing transcript: {transcript_path}", file=sys.stderr)
     data = parse_transcript(transcript_path)
+
     if data["user_message_count"] < 2:
+        print(f"[recall:session-end] skipping - only {data['user_message_count']} user turns",
+              file=sys.stderr)
         sys.exit(0)
 
     summary = build_summary(data, session_id)
     summary_hash = content_hash(summary)
+    memories_written = 0
+    decisions_extracted = 0
 
     if already_written(summary_hash):
+        print("[recall:session-end] summary already written (dedup hit)", file=sys.stderr)
         BRIEF_FILE.parent.mkdir(parents=True, exist_ok=True)
         BRIEF_FILE.write_text(build_brief(data))
         sys.exit(0)
 
     # 1. Write session summary to personal memory
-    memory_ingest(
+    if memory_ingest(
         content=summary,
-        collection=PERSONAL_COLLECTION,
+        collection=PERSONAL,
         metadata={
             "type": "session_summary",
             "session_id": session_id[:8],
@@ -263,26 +236,34 @@ def main():
             "turns": data["user_message_count"],
             "date": datetime.now().strftime("%Y-%m-%d"),
         }
-    )
-    log_usage("write", PERSONAL_COLLECTION, content_len=len(summary),
-              topic="session_summary")
+    ):
+        memories_written += 1
+        print(f"[recall:session-end] wrote session summary to {PERSONAL}", file=sys.stderr)
+
+    log_usage("write", PERSONAL, "hook:session-end",
+              content_len=len(summary), topic="session_summary")
 
     # 2. Write decisions separately (more searchable)
     decisions = extract_decisions(data.get("assistant_text", []))
     if decisions:
+        decisions_extracted = len(decisions)
         decision_text = "## Decisions & Lessons\n" + "\n".join(
             f"- {d}" for d in decisions)
-        memory_ingest(
+        if memory_ingest(
             content=decision_text,
-            collection=PERSONAL_COLLECTION,
+            collection=PERSONAL,
             metadata={
                 "type": "decisions",
                 "session_id": session_id[:8],
                 "date": datetime.now().strftime("%Y-%m-%d"),
             }
-        )
-        log_usage("write", PERSONAL_COLLECTION, content_len=len(decision_text),
-                  topic="decisions")
+        ):
+            memories_written += 1
+            print(f"[recall:session-end] wrote {len(decisions)} decisions to {PERSONAL}",
+                  file=sys.stderr)
+
+        log_usage("write", PERSONAL, "hook:session-end",
+                  content_len=len(decision_text), topic="decisions")
 
     # 3. Significant sessions (5+ files) also go to project memory
     if len(data.get("files_modified", [])) >= 5:
@@ -291,23 +272,38 @@ def main():
             f"Modified {len(data['files_modified'])} files. "
             f"Topics: {'; '.join(data.get('user_topics', ['unknown'])[:3])}"
         )
-        memory_ingest(
+        if memory_ingest(
             content=project_entry,
-            collection=PROJECT_COLLECTION,
+            collection=PROJECT,
             metadata={
                 "type": "session_summary",
                 "date": datetime.now().strftime("%Y-%m-%d"),
                 "files_modified": len(data["files_modified"]),
             }
-        )
-        log_usage("write", PROJECT_COLLECTION, content_len=len(project_entry),
-                  topic="session_summary")
+        ):
+            memories_written += 1
+            print(f"[recall:session-end] wrote project summary to {PROJECT} "
+                  f"({len(data['files_modified'])} files modified)", file=sys.stderr)
+
+        log_usage("write", PROJECT, "hook:session-end",
+                  content_len=len(project_entry), topic="session_summary")
 
     # 4. Update brief for next session
     BRIEF_FILE.parent.mkdir(parents=True, exist_ok=True)
     BRIEF_FILE.write_text(build_brief(data))
+    print("[recall:session-end] brief updated for next session", file=sys.stderr)
 
     mark_written(summary_hash)
+
+    latency = (time.time() - t0) * 1000
+    log_hook_event("session_end", latency_ms=latency,
+                   files_modified=len(data.get("files_modified", [])),
+                   user_turns=data["user_message_count"],
+                   memories_written=memories_written,
+                   decisions_extracted=decisions_extracted)
+
+    print(f"[recall:session-end] done in {latency:.0f}ms "
+          f"({memories_written} memories, {decisions_extracted} decisions)", file=sys.stderr)
     sys.exit(0)
 
 

@@ -1,41 +1,38 @@
 """
-Semantic Memory client for Claude Code.
+Recall - Semantic memory client for Claude Code.
 
 Usage:
-    from smem import query, query_all, write, stats
+    from recall import query, query_all, write, stats
 
-    # Query single collection
     results = query("what happened with the auth bug?")
     results = query("deployment patterns", collection="memory_project", top_k=3)
-
-    # Query across collections (personal + project, merged by relevance)
     results = query_all("deployment patterns")
 
-    # Write to memory
     write("Fixed CORS by adding origin whitelist to middleware",
           topic="bug-fix", tags=["api", "cors"])
 
-    # Check usage stats
     stats()
 """
 
 import json
 import os
+import sqlite3
 import time
 import requests
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-SMEM_HOME = Path(os.environ.get("SMEM_HOME", Path.home() / ".claude-memory"))
-SERVICE_URL = os.environ.get("SMEM_URL", "http://localhost:8765")
-USAGE_LOG = SMEM_HOME / "logs" / "smem_usage.jsonl"
+RECALL_HOME = Path(os.environ.get("RECALL_HOME", Path.home() / ".recall"))
+SERVICE_URL = os.environ.get("RECALL_URL", "http://localhost:8765")
+USAGE_LOG = RECALL_HOME / "logs" / "usage.jsonl"
 USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+DB_PATH = RECALL_HOME / "recall.db"
 
-DEFAULT_PERSONAL = os.environ.get("SMEM_PERSONAL", "memory_personal")
-DEFAULT_PROJECT = os.environ.get("SMEM_PROJECT", "memory_project")
+DEFAULT_PERSONAL = os.environ.get("RECALL_PERSONAL", "memory_personal")
+DEFAULT_PROJECT = os.environ.get("RECALL_PROJECT", "memory_project")
 
-_CALLER = os.environ.get("SMEM_CALLER", os.environ.get("USER", "unknown"))
+_CALLER = os.environ.get("RECALL_CALLER", os.environ.get("USER", "unknown"))
 _SESSION_ID = f"{_CALLER}_{int(time.time())}"
 
 
@@ -77,13 +74,13 @@ def query(question: str, collection: str = None, top_k: int = 5) -> list[dict]:
     except requests.exceptions.ConnectionError:
         _log_usage("query", collection, 0, error="connection_refused",
                    question=question[:200])
-        print("[smem] Service not reachable at", SERVICE_URL)
+        print("[recall] Service not reachable at", SERVICE_URL)
         return []
     except Exception as e:
         latency = (time.time() - t0) * 1000
         _log_usage("query", collection, latency, error=str(e),
                    question=question[:200])
-        print(f"[smem] Query failed: {e}")
+        print(f"[recall] Query failed: {e}")
         return []
 
 
@@ -115,13 +112,13 @@ def write(content: str, collection: str = None,
     except requests.exceptions.ConnectionError:
         _log_usage("write", collection, 0, error="connection_refused",
                    content_len=len(content))
-        print("[smem] Service not reachable at", SERVICE_URL)
+        print("[recall] Service not reachable at", SERVICE_URL)
         return None
     except Exception as e:
         latency = (time.time() - t0) * 1000
         _log_usage("write", collection, latency, error=str(e),
                    content_len=len(content))
-        print(f"[smem] Write failed: {e}")
+        print(f"[recall] Write failed: {e}")
         return None
 
 
@@ -159,11 +156,59 @@ def query_all(question: str, collections: Optional[list[str]] = None,
 
 
 def stats(days: int = 7):
-    """Print usage stats from the log."""
-    if not USAGE_LOG.exists():
-        print("[smem] No usage log yet.")
-        return
+    """Print usage stats. Uses SQLite reporting DB if available, falls back to JSONL."""
+    if DB_PATH.exists():
+        _stats_from_db(days)
+    elif USAGE_LOG.exists():
+        _stats_from_jsonl(days)
+    else:
+        print("[recall] No usage data yet.")
 
+
+def _stats_from_db(days: int):
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+
+    c.execute(f"""
+        SELECT COUNT(*) as total,
+               COUNT(CASE WHEN action = 'query' THEN 1 END) as queries,
+               COUNT(CASE WHEN action = 'ingest' THEN 1 END) as writes,
+               COUNT(CASE WHEN status = 'error' THEN 1 END) as errors,
+               COUNT(CASE WHEN status = 'duplicate' THEN 1 END) as duplicates,
+               ROUND(AVG(CASE WHEN action = 'query' THEN latency_ms END), 1) as avg_query_ms,
+               ROUND(AVG(CASE WHEN action = 'ingest' THEN latency_ms END), 1) as avg_write_ms
+        FROM operations WHERE ts > datetime('now', '-{days} days')
+    """)
+    row = c.fetchone()
+
+    print(f"[recall] Usage stats (last {days} days):")
+    print(f"  Queries:     {row['queries']}  (avg {row['avg_query_ms'] or 0}ms)")
+    print(f"  Writes:      {row['writes']}  (avg {row['avg_write_ms'] or 0}ms)")
+    print(f"  Duplicates:  {row['duplicates']}")
+    print(f"  Errors:      {row['errors']}")
+    print(f"  Total:       {row['total']} operations")
+
+    c.execute(f"""
+        SELECT collection, COUNT(*) as count
+        FROM operations WHERE ts > datetime('now', '-{days} days')
+        GROUP BY collection ORDER BY count DESC
+    """)
+    by_col = {row["collection"]: row["count"] for row in c.fetchall()}
+    print(f"  By collection: {by_col}")
+
+    c.execute(f"""
+        SELECT caller, COUNT(*) as count
+        FROM operations WHERE ts > datetime('now', '-{days} days')
+        GROUP BY caller ORDER BY count DESC
+    """)
+    by_caller = {row["caller"]: row["count"] for row in c.fetchall()}
+    print(f"  By caller:     {by_caller}")
+
+    conn.close()
+
+
+def _stats_from_jsonl(days: int):
     entries = []
     for line in USAGE_LOG.read_text().strip().split("\n"):
         if line:
@@ -173,7 +218,7 @@ def stats(days: int = 7):
                 pass
 
     if not entries:
-        print("[smem] No usage entries.")
+        print("[recall] No usage entries.")
         return
 
     cutoff = datetime.now().timestamp() - (days * 86400)
@@ -187,7 +232,7 @@ def stats(days: int = 7):
     avg_q = sum(e["latency_ms"] for e in queries) / len(queries) if queries else 0
     avg_w = sum(e["latency_ms"] for e in writes) / len(writes) if writes else 0
 
-    print(f"[smem] Usage stats (last {days} days):")
+    print(f"[recall] Usage stats (last {days} days):")
     print(f"  Queries:  {len(queries)}  (avg {avg_q:.0f}ms)")
     print(f"  Writes:   {len(writes)}  (avg {avg_w:.0f}ms)")
     print(f"  Errors:   {len(errors)}")
