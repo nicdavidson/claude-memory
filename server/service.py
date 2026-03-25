@@ -19,7 +19,9 @@ Endpoints:
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import sqlite3
 import sys
 import time as _time
@@ -194,6 +196,7 @@ class Query(BaseModel):
     collection: str = "memory_personal"
     top_k: int = 5
     filters: Optional[Dict[str, Any]] = None
+    rerank: bool = False  # Enable hybrid reranking with keyword boost + source diversity
 
 
 class IngestResponse(BaseModel):
@@ -206,6 +209,106 @@ class QueryResponse(BaseModel):
     results: List[Dict[str, Any]]
     query: str
     collection: str
+
+
+# -- Reranking -------------------------------------------------------------
+
+# Stopwords for keyword extraction (common English words that add no signal)
+_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "is", "it", "this", "that", "was", "are",
+    "be", "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "may", "might", "can", "shall",
+    "not", "no", "so", "if", "as", "we", "he", "she", "they", "i", "you",
+    "me", "my", "our", "your", "its", "their", "what", "which", "who",
+    "when", "where", "how", "all", "each", "every", "both", "few", "more",
+    "most", "other", "some", "such", "than", "too", "very", "just", "about",
+})
+
+
+def _extract_keywords(text: str) -> set[str]:
+    """Extract meaningful keywords from text (lowercase, stopword-filtered, len>2)."""
+    words = re.findall(r'[a-z0-9]+', text.lower())
+    return {w for w in words if len(w) > 2 and w not in _STOPWORDS}
+
+
+def _rerank_results(results: list[dict], query_text: str,
+                    quality_gate: float = 1.5,
+                    diversity_penalty: float = 0.85) -> list[dict]:
+    """Rerank results with hybrid scoring: semantic + keyword boost + source diversity.
+
+    ChromaDB uses L2 distance (lower = better). We compute a combined score
+    that rewards keyword overlap and penalizes source clustering.
+
+    Args:
+        results: List of dicts with content, distance, metadata, id
+        query_text: Original query string
+        quality_gate: Max L2 distance to keep (higher = more permissive)
+        diversity_penalty: Multiplier applied per repeated source (0.85 = 15% penalty each time)
+    """
+    if not results:
+        return results
+
+    # Extract query keywords
+    query_kw = _extract_keywords(query_text)
+    if not query_kw:
+        # No meaningful keywords — just apply quality gate
+        return [r for r in results if r.get("distance", 999) < quality_gate]
+
+    scored = []
+    for r in results:
+        dist = r.get("distance", 999)
+        if dist >= quality_gate:
+            continue
+
+        content = r.get("content", "")
+        content_kw = _extract_keywords(content)
+
+        # Keyword overlap boost: what fraction of query keywords appear in content
+        if query_kw:
+            overlap = len(query_kw & content_kw) / len(query_kw)
+            kw_boost = math.sqrt(overlap) * 0.1 * (1 / max(dist, 0.01))
+        else:
+            kw_boost = 0
+
+        # Direct term match: check for longer query terms in content
+        content_lower = content.lower()
+        long_terms = [t for t in query_kw if len(t) > 3]
+        if long_terms:
+            term_hits = sum(1 for t in long_terms if t in content_lower)
+            term_ratio = term_hits / len(long_terms)
+            term_boost = math.sqrt(term_ratio) * 0.075 * (1 / max(dist, 0.01))
+        else:
+            term_boost = 0
+
+        # Combined score (lower = better, so we subtract boosts from distance)
+        combined = dist - kw_boost - term_boost
+        r["_rerank_score"] = combined
+        scored.append(r)
+
+    # Sort by reranked score
+    scored.sort(key=lambda x: x["_rerank_score"])
+
+    # Apply source diversity penalty
+    source_counts: dict[str, int] = {}
+    diversified = []
+    for r in scored:
+        # Use collection as source, or metadata source field
+        source = r.get("collection", r.get("metadata", {}).get("topic", "unknown"))
+        count = source_counts.get(source, 0)
+        if count > 0:
+            r["_rerank_score"] *= (1 / (diversity_penalty ** count))
+        source_counts[source] = count + 1
+        diversified.append(r)
+
+    # Re-sort after diversity penalty
+    diversified.sort(key=lambda x: x["_rerank_score"])
+
+    # Clean up internal scoring fields
+    for r in diversified:
+        r.pop("_rerank_score", None)
+
+    return diversified
 
 
 # -- Endpoints -------------------------------------------------------------
@@ -288,9 +391,12 @@ async def query_memory(query: Query):
         query_embedding = embedding_model.encode(query.query, convert_to_tensor=True)
         query_embedding_list = query_embedding.cpu().tolist()
 
+        # Fetch extra results when reranking to give the reranker headroom
+        fetch_k = query.top_k * 3 if query.rerank else query.top_k
+
         results = collection.query(
             query_embeddings=[query_embedding_list],
-            n_results=query.top_k,
+            n_results=fetch_k,
             where=query.filters
         )
 
@@ -304,10 +410,16 @@ async def query_memory(query: Query):
                     "id": results["ids"][0][i] if results["ids"] else None
                 })
 
+        # Apply hybrid reranking if requested
+        if query.rerank and formatted:
+            formatted = _rerank_results(formatted, query.query)
+            formatted = formatted[:query.top_k]
+
         latency_ms = round((_time.time() - t0) * 1000, 1)
         top_dist = formatted[0]["distance"] if formatted else None
         _report("query", query.collection, latency_ms,
-                result_count=len(formatted), top_distance=top_dist)
+                result_count=len(formatted), top_distance=top_dist,
+                reranked=query.rerank)
         return QueryResponse(results=formatted, query=query.query,
                              collection=query.collection)
 
